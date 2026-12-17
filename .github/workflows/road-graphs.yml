@@ -60,7 +60,8 @@ jobs:
           if [ -n "$ONLY" ]; then
             ALL=$(echo "$ONLY" | tr 'a-z,' 'A-Z ')
           else
-            ALL=$(curl -sf https://chargemycar-40707.web.app/data/v2/WW/countries.json | python -c "import json,sys; print(' '.join(c['code'] for c in json.load(sys.stdin)['countries']))")
+            # Morocco and France have their own station data, so they are not in the world list.
+            ALL="MA FR $(curl -sf https://chargemycar-40707.web.app/data/v2/WW/countries.json | python -c "import json,sys; print(' '.join(c['code'] for c in json.load(sys.stdin)['countries'] if c['code'] not in ('MA', 'FR')))")"
           fi
           TODO=()
           for CC in $ALL; do
