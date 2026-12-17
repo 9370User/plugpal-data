@@ -1,0 +1,125 @@
+name: Offline road graphs (world)
+
+# Builds the offline road graph of every country the PlugPal app lists (data/v2/WW/countries.json)
+# from Overture Maps, one job per country, and publishes it to Cloudflare R2 (bucket plugpal-data)
+# and the release "roads" of this repo. The app downloads it from there with an offline country.
+# Firebase Hosting never gets the world: the app's nightly job copies only Morocco and France.
+# Runs here, in this public repo, because public repos have no limit on Actions minutes.
+# scripts/ and src/ are copies from the app repo (packages/core): update them together.
+#
+# A country is rebuilt only when Overture has a newer release than its published graph, so a run
+# with nothing new takes a minute. A country that fails is retried by the next run.
+
+on:
+  schedule:
+    - cron: '30 3 * * 1' # Mondays; Overture publishes about once a month
+  workflow_dispatch:
+    inputs:
+      countries:
+        description: 'Only these countries (comma-separated codes); empty = all'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild even when the published graph is up to date'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # uploads to the release "roads" of this repo
+
+concurrency:
+  group: road-graphs
+  cancel-in-progress: false
+
+env:
+  R2_PUBLIC: https://pub-f33ace9b9c68411cba29b69f7b3b3a26.r2.dev
+  DATA_REPO: ${{ github.repository }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      countries: ${{ steps.plan.outputs.countries }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Countries to build
+        id: plan
+        env:
+          ONLY: ${{ inputs.countries }}
+          FORCE: ${{ inputs.force }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pip install -q duckdb
+          REL=$(python scripts/extract_roads.py --latest)
+          echo "release=$REL" >> "$GITHUB_OUTPUT"
+          if [ -n "$ONLY" ]; then
+            ALL=$(echo "$ONLY" | tr 'a-z,' 'A-Z ')
+          else
+            ALL=$(curl -sf https://chargemycar-40707.web.app/data/v2/WW/countries.json | python -c "import json,sys; print(' '.join(c['code'] for c in json.load(sys.stdin)['countries']))")
+          fi
+          TODO=()
+          for CC in $ALL; do
+            # Done when both R2 and GitHub have this Overture release.
+            if [ "$FORCE" != true ] && curl -sf "$R2_PUBLIC/v2/$CC/roads.json" | grep -q "\"release\": \"$REL\"" \
+              && curl -sfL "https://github.com/$DATA_REPO/releases/download/roads/roads-$CC.json" | grep -q "\"release\": \"$REL\""; then
+              continue
+            fi
+            TODO+=("\"$CC\"")
+          done
+          LIST="[$(IFS=,; echo "${TODO[*]}")]"
+          echo "countries=$LIST" >> "$GITHUB_OUTPUT"
+          echo "Overture $REL: ${#TODO[@]} countries to build: $LIST" >> "$GITHUB_STEP_SUMMARY"
+          if [ ${#TODO[@]} -gt 0 ] && [ -n "$GH_TOKEN" ]; then
+            gh release view roads --repo "$DATA_REPO" >/dev/null 2>&1 || \
+              gh release create roads --repo "$DATA_REPO" --title "Offline road graphs" \
+                --notes "Offline road graphs per country for the PlugPal app, built from Overture Maps (ODbL, (c) OpenStreetMap contributors). Replaced by the app's data job; do not edit by hand."
+          fi
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.countries != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        country: ${{ fromJSON(needs.plan.outputs.countries) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Extract and build ${{ matrix.country }}
+        env:
+          CC: ${{ matrix.country }}
+          REL: ${{ needs.plan.outputs.release }}
+        run: |
+          pip install -q duckdb
+          python scripts/extract_roads.py --country "$CC" --release "$REL" --out "$RUNNER_TEMP/$CC.ndjson.gz"
+          NODE_OPTIONS=--max-old-space-size=12288 npx -y tsx@4 scripts/build-roads.ts --country "$CC" --release "$REL" --in "$RUNNER_TEMP/$CC.ndjson.gz" --out "$RUNNER_TEMP/out" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload ${{ matrix.country }}
+        env:
+          CC: ${{ matrix.country }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT: https://9f91bc28c05a5bc47be78cc4808f9e44.r2.cloudflarestorage.com
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          O="$RUNNER_TEMP/out"
+          # GitHub first: R2's roads.json is what marks the country done for the next run.
+          cp "$O/roads.json" "$RUNNER_TEMP/roads-$CC.json"
+          cp "$O/roads.bin.gz" "$RUNNER_TEMP/roads-$CC.bin.gz"
+          gh release upload roads "$RUNNER_TEMP/roads-$CC.bin.gz" "$RUNNER_TEMP/roads-$CC.json" --repo "$DATA_REPO" --clobber
+          aws s3 cp "$O/roads.bin.gz" "s3://plugpal-data/v2/$CC/roads.bin.gz" --endpoint-url "$R2_ENDPOINT" --content-type application/gzip --only-show-errors
+          aws s3 cp "$O/roads.json" "s3://plugpal-data/v2/$CC/roads.json" --endpoint-url "$R2_ENDPOINT" --content-type application/json --cache-control max-age=3600 --only-show-errors
+          echo "$CC: uploaded to R2 and GitHub." >> "$GITHUB_STEP_SUMMARY"
